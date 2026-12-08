@@ -4,15 +4,16 @@ import com.google.gson.GsonBuilder
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.nanagokyuu.ultrahard.UltraHardMod
+import com.nanagokyuu.ultrahard.core.UltraHardFeatureRegistry
 import java.io.Writer
 import java.nio.file.Files
 import java.nio.file.Path
 import net.fabricmc.loader.api.FabricLoader
 
-/** 配置只在初始化时加载；非法字段仅在内存回退，保留原值以便服主排查。 */
+/** 配置加载、版本迁移与热重载；非法字段仅在内存回退，保留原文件供排查。 */
 object UltraHardConfigs {
 	private val gson = GsonBuilder().setPrettyPrinting().create()
-	private val path: Path = FabricLoader.getInstance().configDir.resolve("ultrahard.json")
+	private val path: Path by lazy { FabricLoader.getInstance().configDir.resolve("ultrahard.json") }
 
 	@Volatile
 	@get:JvmStatic
@@ -27,41 +28,24 @@ object UltraHardConfigs {
 		}
 	}
 
-	/** 读取失败时记录错误并在内存使用默认值，不用默认配置覆盖损坏文件，便于人工排查。 */
+	/** 运行期热重载配置并通知所有已注册模块。 */
+	fun reload(): UltraHardConfig {
+		load()
+		UltraHardFeatureRegistry.onConfigReloaded()
+		return values
+	}
+
 	private fun read(path: Path): UltraHardConfig {
 		return try {
 			val configJson = Files.newBufferedReader(path).use { reader ->
 				JsonParser.parseReader(reader).asJsonObject
 			}
-			// 旧配置缺少新字段时，Gson 会为基础类型填零值；先补齐默认值再反序列化。
 			val defaults = gson.toJsonTree(UltraHardConfig()).asJsonObject
-			var changed = false
-			if (!configJson.has("configVersion")) {
-				// 只迁移旧版默认的 25%；非默认比例视为服主的自定义设置并保留。
-				if (runCatching { configJson.get("playerAttackOverflowMultiplier")?.asFloat }.getOrNull() == 0.25f) {
-					configJson.addProperty("playerAttackOverflowMultiplier", 0.5f)
-					changed = true
-				}
-			}
-			// 旧版最低治疗字段已失效，移除以免误导服主。
-			if (configJson.remove("lifestealMinimumHealing") != null) changed = true
-			// 移除已被连续护甲倍率和新睡眠治疗模型替代的旧字段。
-			for (key in listOf("enemyDamageBaseMultiplier", "enemyDamageAfterIronMultiplier", "enemyDamageAfterDiamondMultiplier", "sleepHealingAmount")) {
-				if (configJson.remove(key) != null) changed = true
-			}
-			// 4 版将当前生命的击杀数量改为按怪物生命值累计的战斗经验。
-			if (configJson.get("configVersion")?.asInt ?: 0 < 4) {
-				for (key in listOf("killDamageReductionPerKill", "killDamageReductionMaximumKills", "killDamageMilestoneInterval")) {
-					if (configJson.remove(key) != null) changed = true
-				}
-				configJson.addProperty("configVersion", 4)
-				changed = true
-			}
+			var changed = migrate(configJson)
 			if (addMissingDefaults(configJson, defaults)) changed = true
 			if (changed) {
 				Files.newBufferedWriter(path).use { writer: Writer -> gson.toJson(configJson, writer) }
 			}
-			// 先完成缺项补齐和版本迁移，再在副本中校验，不把非法原值覆盖掉。
 			gson.fromJson(UltraHardConfigValidation.validate(configJson, defaults), UltraHardConfig::class.java)
 		} catch (exception: Exception) {
 			UltraHardMod.LOGGER.error("Could not read {}, using defaults", path, exception)
@@ -69,9 +53,86 @@ object UltraHardConfigs {
 		}
 	}
 
+	internal fun migrate(configJson: JsonObject): Boolean {
+		var changed = false
+		val version = runCatching { configJson.get("configVersion")?.asInt }.getOrNull() ?: 0
+		val retiredKeys = listOf(
+			"lifestealMinimumHealing",
+			"enemyDamageBaseMultiplier",
+			"enemyDamageAfterIronMultiplier",
+			"enemyDamageAfterDiamondMultiplier",
+			"sleepHealingAmount",
+			"killDamageReductionPerKill",
+			"killDamageReductionMaximumKills",
+			"killDamageMilestoneInterval",
+			"armorDamageScaling",
+			"maximumArmorDamageBonus",
+			"playerAttackCapFraction",
+			"playerAttackOverflowMultiplier",
+			"damageCapParticleCount",
+			"killDamageReductionPerExperience",
+			"killDamageMinimumMultiplier",
+			"zombieUnarmedYieldDistance",
+			"eliteHunterRangeBonus",
+			"eliteToughArmorBonus",
+			"eliteEnchantedGoldenAppleChance",
+			// v6 退役的旧版孤立 AI 配置项（已由怪物联盟协同 AI 取代）
+			"aiUpdateIntervalTicks",
+			"targetScanRadius",
+			"threatPerDamage",
+			"threatDecayPerSecond",
+			"threatMaximum",
+			"targetEquipmentPenalty",
+			"targetDistancePenalty",
+			"targetSwitchMargin",
+			"targetLockTicks",
+			"zombieCoordinationRadius",
+			"zombieFlankDistance",
+			"zombieFrontDistance",
+			"zombieCoordinationSpeed",
+			"skeletonMinimumDistance",
+			"skeletonRetreatDistance",
+			"skeletonRetreatSpeed",
+			"witchBacklineDistance",
+			"witchHealRadius",
+			"witchRetreatSpeed",
+		)
+		for (key in retiredKeys) {
+			if (configJson.remove(key) != null) changed = true
+		}
+		if (version < 5) {
+			// 旧默认 2x 耐久平滑迁移到新的 1.5x 默认值；旧 0.0 自瞄箭矢散布迁移到 1.5f。
+			if (runCatching { configJson.get("durabilityDamageMultiplier")?.asFloat }.getOrNull() == 2.0f) {
+				configJson.addProperty("durabilityDamageMultiplier", 1.5f)
+				changed = true
+			}
+			if (runCatching { configJson.get("skeletonArrowInaccuracy")?.asFloat }.getOrNull() == 0.0f) {
+				configJson.addProperty("skeletonArrowInaccuracy", 1.5f)
+				changed = true
+			}
+			// 旧默认精英概率过高（25%/5%/1%），迁移到新的平衡原型概率。
+			if (runCatching { configJson.get("eliteSingleChance")?.asFloat }.getOrNull() == 0.25f) {
+				configJson.addProperty("eliteSingleChance", 0.08f)
+				changed = true
+			}
+			if (runCatching { configJson.get("eliteDoubleChance")?.asFloat }.getOrNull() == 0.05f) {
+				configJson.addProperty("eliteDoubleChance", 0.02f)
+				changed = true
+			}
+			if (runCatching { configJson.get("eliteTripleChance")?.asFloat }.getOrNull() == 0.01f) {
+				configJson.addProperty("eliteTripleChance", 0.003f)
+				changed = true
+			}
+		}
+		if (version < 6) {
+			configJson.addProperty("configVersion", 6)
+			changed = true
+		}
+		return changed
+	}
+
 	private fun addMissingDefaults(configJson: JsonObject, defaults: JsonObject): Boolean {
 		var changed = false
-		// 不覆盖已有配置，也保留将来版本或第三方写入的未知字段。
 		for ((key, value) in defaults.entrySet()) {
 			if (!configJson.has(key)) {
 				configJson.add(key, value)

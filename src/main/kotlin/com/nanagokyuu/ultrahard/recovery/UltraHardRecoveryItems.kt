@@ -1,6 +1,7 @@
 package com.nanagokyuu.ultrahard.recovery
 
 import com.nanagokyuu.ultrahard.UltraHardMod
+import com.nanagokyuu.ultrahard.loot.UltraHardDifficultyLootCondition
 import net.fabricmc.fabric.api.creativetab.v1.CreativeModeTabEvents
 import net.fabricmc.fabric.api.loot.v3.LootTableEvents
 import net.minecraft.core.Registry
@@ -19,7 +20,7 @@ import net.minecraft.world.level.storage.loot.predicates.LootItemRandomChanceCon
 import net.minecraft.world.level.storage.loot.providers.number.ConstantValue
 import net.minecraft.world.level.storage.loot.providers.number.UniformGenerator
 
-/** 注册补给、创造栏入口和追加战利品池，不覆盖原版宝箱内容。 */
+/** 注册补给、创造栏入口和仅在 Ultra Hard 生效的宝箱战利品池，不污染其他难度的世界宝箱。 */
 object UltraHardRecoveryItems {
 	val SIMPLE_BANDAGE: Item = register("simple_bandage", false)
 	val NOURISHING_SOUP: Item = register("nourishing_soup", true)
@@ -27,11 +28,12 @@ object UltraHardRecoveryItems {
 	private fun register(name: String, soup: Boolean): Item {
 		val key = ResourceKey.create(Registries.ITEM, UltraHardMod.id(name))
 		val properties = Item.Properties().setId(key).stacksTo(if (soup) 1 else 16)
-			.component(DataComponents.USE_EFFECTS, UseEffects(false, true, if (soup) 0.2f else 0.35f))
+			.component(DataComponents.USE_EFFECTS, UseEffects(false, true, if (soup) 0.3f else 0.5f))
 		if (soup) {
-			// 仅提供食物属性，不挂原版自动消耗组件，避免绕过治疗互斥和完成检查。
-			properties.component(DataComponents.FOOD, FoodProperties.Builder()
-				.nutrition(8).saturationModifier(0.6f).alwaysEdible().build())
+			properties.component(
+				DataComponents.FOOD,
+				FoodProperties.Builder().nutrition(8).saturationModifier(0.6f).alwaysEdible().build(),
+			)
 		}
 		return Registry.register(BuiltInRegistries.ITEM, key, RecoveryItem(properties, soup))
 	}
@@ -48,11 +50,14 @@ object UltraHardRecoveryItems {
 			val path = id.path
 			if (!path.startsWith("chests/village/") && path !in supplyChests) return@register
 			val bonusChest = path == "chests/spawn_bonus_chest"
-			// 常见探索箱75%追加2～4份；开局奖励箱保证提供3份，已生成的战利品不会被追溯改写。
 			val count = if (bonusChest) ConstantValue.exactly(3.0f) else UniformGenerator.between(2.0f, 4.0f)
-			table.withPool(LootPool.lootPool().setRolls(ConstantValue.exactly(1.0f))
-				.`when`(LootItemRandomChanceCondition.randomChance(if (bonusChest) 1.0f else 0.75f))
-				.add(LootItem.lootTableItem(SIMPLE_BANDAGE).apply(SetItemCountFunction.setCount(count))))
+			table.withPool(
+				LootPool.lootPool()
+					.setRolls(ConstantValue.exactly(1.0f))
+					.`when`(UltraHardDifficultyLootCondition.builder())
+					.`when`(LootItemRandomChanceCondition.randomChance(if (bonusChest) 1.0f else 0.75f))
+					.add(LootItem.lootTableItem(SIMPLE_BANDAGE).apply(SetItemCountFunction.setCount(count))),
+			)
 		}
 	}
 

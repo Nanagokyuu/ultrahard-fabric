@@ -1,6 +1,7 @@
 package com.nanagokyuu.ultrahard.ai
 
 import com.nanagokyuu.ultrahard.config.UltraHardConfigs
+import com.nanagokyuu.ultrahard.difficulty.UltraHardDifficulties
 import com.nanagokyuu.ultrahard.mixin.accessor.MobSunProtectionAccessor
 import java.util.EnumSet
 import java.util.WeakHashMap
@@ -14,38 +15,42 @@ import net.minecraft.tags.FluidTags
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.Mob
 import net.minecraft.world.entity.ai.goal.Goal
+import net.minecraft.world.entity.monster.Enemy
+import net.minecraft.world.entity.monster.Monster
 import net.minecraft.world.entity.monster.Phantom
 import net.minecraft.world.phys.Vec3
 
-/** 负责与世界环境相关的 AI：亡灵寻找避阳位置。 */
+/**
+ * 负责与世界环境相关的 AI：白天会自燃的亡灵寻找避阳位置。
+ * 仅挂载于 BURN_IN_DAYLIGHT 亡灵、雨天豁免、采用由近及远螺旋采样。
+ */
 internal object WorldAi {
-	// 使用弱引用记录避阳状态，实体卸载后不阻止其被回收。
 	private val sheltering = WeakHashMap<Mob, Boolean>()
 
 	fun isSheltering(mob: Mob): Boolean = sheltering[mob] == true
 
-	/** 以高优先级占用移动任务；是否需要避阳在每次启动与持续检查时动态决定。 */
 	fun registerUndeadShelter(mob: Mob) {
-		mob.goalSelector.addGoal(-1, UndeadShelterGoal(mob))
+		if (mob is Phantom || !mob.`is`(EntityTypeTags.UNDEAD) || !mob.`is`(EntityTypeTags.BURN_IN_DAYLIGHT)) {
+			return
+		}
+		mob.goalSelector.addGoal(1, UndeadShelterGoal(mob))
 	}
 
-	/** 安全点必须已加载、容纳实体，并且是水域或有支撑且遮住眼部天空的位置。 */
 	private fun isShelter(level: ServerLevel, mob: Mob, candidate: BlockPos): Boolean {
 		if (!level.isLoaded(candidate)) return false
 		val water = level.getFluidState(candidate).`is`(FluidTags.WATER)
-		val shade = level.getBlockState(candidate).isAir && level.getBlockState(candidate.below()).isFaceSturdy(level, candidate.below(), Direction.UP)
+		val shade = level.getBlockState(candidate).isAir
+			&& level.getBlockState(candidate.below()).isFaceSturdy(level, candidate.below(), Direction.UP)
 			&& !level.canSeeSky(BlockPos.containing(candidate.x + 0.5, candidate.y + mob.eyeHeight.toDouble(), candidate.z + 0.5))
 		return (water || shade) && level.noCollision(mob, mob.boundingBox.move(Vec3.atBottomCenterOf(candidate).subtract(mob.position())))
 	}
 
-	/** 近距离交战优先于避阳，但仅适用于超困难中的敌对亡灵。 */
 	fun shouldPrioritizeNearbyPlayer(mob: Mob): Boolean {
-		val level = AiSupport.ultraHardLevel(mob) ?: return false
-		if (!mob.`is`(EntityTypeTags.UNDEAD) || !AiSupport.isHostile(mob)) return false
+		val level = (mob.level() as? ServerLevel)?.takeIf(UltraHardDifficulties::isUltraHard) ?: return false
+		if (!mob.`is`(EntityTypeTags.UNDEAD) || !(mob is Enemy || mob is Monster)) return false
 		return level.players().any { isNearbyPlayer(mob, it) }
 	}
 
-	/** 横向为以生物为中心的16×16方形，高差最多8格，不采用圆形半径。 */
 	fun isNearbyPlayer(mob: Mob, player: LivingEntity?): Boolean {
 		return player is ServerPlayer && player.level() === mob.level()
 			&& player.isAlive && !player.isSpectator && !player.isCreative && mob.canAttack(player)
@@ -54,7 +59,10 @@ internal object WorldAi {
 			&& abs(player.y - mob.y) <= 8.0
 	}
 
-	/** 在安全处持续持有移动控制权，直到入夜、装备防晒物或附近出现玩家。 */
+	fun clearAll() {
+		sheltering.clear()
+	}
+
 	private class UndeadShelterGoal(private val mob: Mob) : Goal() {
 		private var destination: BlockPos? = null
 		private var searchedFrom: BlockPos? = null
@@ -65,26 +73,28 @@ internal object WorldAi {
 			setFlags(EnumSet.of(Flag.MOVE))
 		}
 
-		/** 实时读取防晒槽位与昼夜状态，头饰破损后无需重新生成即可恢复避阳。 */
+		private fun isScheduled(): Boolean =
+			Math.floorMod(mob.tickCount.toLong() + mob.id, UltraHardConfigs.values.undeadShelterSearchIntervalTicks.toLong()) == 0L
+
 		private fun eligibleLevel(): ServerLevel? {
-			val level = AiSupport.ultraHardLevel(mob) ?: return null
+			val level = (mob.level() as? ServerLevel)?.takeIf(UltraHardDifficulties::isUltraHard) ?: return null
 			if (shouldPrioritizeNearbyPlayer(mob)) {
 				searchAfter = 0L
 				searchedFrom = null
 				return null
 			}
-			if (!mob.isAlive || mob is Phantom || mob.fireImmune()
-				|| !mob.`is`(EntityTypeTags.UNDEAD) || !mob.`is`(EntityTypeTags.BURN_IN_DAYLIGHT)) return null
-			// 使用原版指定的防晒槽位，兼容僵尸马等使用身体装备而非头饰的亡灵。
+			if (!mob.isAlive || mob.fireImmune()) return null
 			val protectionSlot = (mob as MobSunProtectionAccessor).`ultrahard$getSunProtectionSlot`()
 			if (!mob.getItemBySlot(protectionSlot).isEmpty) {
 				searchAfter = 0L
 				searchedFrom = null
 				return null
 			}
+			val isOnFire = mob.isOnFire
+			if (!isOnFire && level.isRainingAt(mob.blockPosition())) return null
 			val daytime = level.dimensionType().hasSkyLight() && !level.dimensionType().hasFixedTime()
 				&& Math.floorMod(level.defaultClockTime, 24_000L) < 13_000L
-			return level.takeIf { daytime || mob.isOnFire }
+			return level.takeIf { daytime || isOnFire }
 		}
 
 		override fun canUse(): Boolean {
@@ -94,7 +104,7 @@ internal object WorldAi {
 
 		override fun canContinueToUse(): Boolean = eligibleLevel() != null && destination != null
 
-		override fun requiresUpdateEveryTick(): Boolean = true
+		override fun requiresUpdateEveryTick(): Boolean = false
 
 		override fun start() {
 			sheltering[mob] = true
@@ -111,7 +121,6 @@ internal object WorldAi {
 		override fun tick() {
 			val level = eligibleLevel() ?: return
 			val current = mob.blockPosition()
-			// 火焰状态变化时立即重新排序目的地，避免继续前往不能灭火的阴影。
 			val wantsWater = mob.isOnFire && !mob.isInWater
 			if (!wantsWater && isShelter(level, mob, current)) destination = current
 			if (wantsWater != seekingWater) {
@@ -130,11 +139,9 @@ internal object WorldAi {
 			if (current == selected && isShelter(level, mob, current)) {
 				mob.navigation.stop()
 				mob.moveControl.setWait()
-				mob.zza = 0.0f
-				mob.xxa = 0.0f
 				return
 			}
-			if (!AiSupport.isScheduled(mob, UltraHardConfigs.values.undeadShelterSearchIntervalTicks)) return
+			if (!isScheduled()) return
 			if (!mob.navigation.isDone && mob.navigation.path?.target == selected) return
 			val path = mob.navigation.createPath(selected, 0)
 			if (path != null && path.canReach() && mob.navigation.moveTo(path, UltraHardConfigs.values.undeadShelterSpeed)) return
@@ -143,7 +150,6 @@ internal object WorldAi {
 			searchedFrom = current
 		}
 
-		/** 优先尝试最近水源，找不到可达水源再用阴影；失败后限频以控制寻路成本。 */
 		private fun findDestination(level: ServerLevel): Boolean {
 			val center = mob.blockPosition()
 			val now = level.gameTime
@@ -155,23 +161,33 @@ internal object WorldAi {
 				return true
 			}
 			if (now < searchAfter && searchedFrom?.distSqr(center)?.let { it < 16.0 } == true) return false
-			if (!AiSupport.isScheduled(mob, UltraHardConfigs.values.undeadShelterSearchIntervalTicks)) return false
+			if (!isScheduled()) return false
 			searchedFrom = center
 			searchAfter = now + 100L
-			val radius = UltraHardConfigs.values.undeadShelterSearchRadius
-			val candidates = ArrayList<BlockPos>()
-			for (xOffset in -radius..radius) {
-				for (zOffset in -radius..radius) {
-					for (yOffset in -1..2) {
-						val candidate = center.offset(xOffset, yOffset, zOffset)
-						if (isShelter(level, mob, candidate)) candidates.add(candidate)
+
+			val maxRadius = UltraHardConfigs.values.undeadShelterSearchRadius.coerceIn(1, 8)
+			val candidates = ArrayList<BlockPos>(24)
+			outer@ for (r in 1..maxRadius) {
+				for (dx in -r..r) {
+					for (dz in -r..r) {
+						if (abs(dx) != r && abs(dz) != r) continue
+						for (dy in 0..1) {
+							val candidate = center.offset(dx, dy, dz)
+							if (isShelter(level, mob, candidate)) {
+								candidates.add(candidate)
+								if (candidates.size >= 24) break@outer
+							}
+						}
 					}
 				}
 			}
-			val ranked = candidates.sortedWith(compareBy<BlockPos> {
-				if (wantsWater && !level.getFluidState(it).`is`(FluidTags.WATER)) 1 else 0
-			}.thenBy { it.distSqr(center) })
-			for (candidate in ranked.take(8)) {
+
+			val ranked = candidates.sortedWith(
+				compareBy<BlockPos> {
+					if (wantsWater && !level.getFluidState(it).`is`(FluidTags.WATER)) 1 else 0
+				}.thenBy { it.distSqr(center) },
+			)
+			for (candidate in ranked.take(4)) {
 				val path = mob.navigation.createPath(candidate, 0)
 				if (path != null && path.canReach()) {
 					destination = candidate
@@ -181,5 +197,4 @@ internal object WorldAi {
 			return false
 		}
 	}
-
 }

@@ -1,13 +1,15 @@
 package com.nanagokyuu.ultrahard.events
 
+import com.nanagokyuu.ultrahard.UltraHardMod
 import com.nanagokyuu.ultrahard.UltraHardPlayerState
+import com.nanagokyuu.ultrahard.combat.CombatMath
 import com.nanagokyuu.ultrahard.config.UltraHardConfigs
 import com.nanagokyuu.ultrahard.difficulty.UltraHardDifficulties
-import com.nanagokyuu.ultrahard.equipment.UltraHardEquipment
 import com.nanagokyuu.ultrahard.elite.EliteMob
 import com.nanagokyuu.ultrahard.network.CombatExperiencePayload
 import java.util.UUID
 import java.util.WeakHashMap
+import kotlin.math.ceil
 import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking
 import net.minecraft.core.particles.ParticleTypes
@@ -15,32 +17,46 @@ import net.minecraft.network.chat.Component
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.world.entity.Entity
-import net.minecraft.world.entity.monster.Enemy
-import net.minecraft.world.entity.monster.Monster
+import net.minecraft.world.entity.LivingEntity
+import net.minecraft.world.entity.ai.attributes.AttributeModifier
+import net.minecraft.world.entity.ai.attributes.Attributes
 import net.minecraft.world.entity.boss.enderdragon.EnderDragon
 import net.minecraft.world.entity.boss.wither.WitherBoss
+import net.minecraft.world.entity.monster.Enemy
+import net.minecraft.world.entity.monster.Monster
 import net.minecraft.world.entity.monster.warden.Warden
 import net.minecraft.world.entity.projectile.Projectile
 import net.minecraft.world.level.GameType
-import kotlin.math.ceil
 
-/** 负责当前生命战斗经验、死亡总结和模式切换清零；经验本身由玩家存档持久化。 */
+/**
+ * 战意（Battle Momentum）与本命战斗磨炼系统。
+ * 修复旧版忘记调用 register() 导致整个系统沦为死代码的缺陷，并升级为即时正反馈 + 长线里程碑双轨模型。
+ */
 internal object UltraHardKillStreak {
-	/** 记录上一帧的游戏模式，用于检测进入创造或旁观并清空当前生命战斗经验。 */
+	private val MOMENTUM_SPEED_ID = UltraHardMod.id("momentum_speed")
+	private val MOMENTUM_ATTACK_SPEED_ID = UltraHardMod.id("momentum_attack_speed")
+
+	private data class MomentumState(
+		var value: Int = 0,
+		var lastCombatTick: Long = Long.MIN_VALUE,
+		var lastDecayTick: Long = Long.MIN_VALUE,
+	)
+
+	private val momentumStates = HashMap<UUID, MomentumState>()
 	private val previousGameModes = HashMap<UUID, GameType>()
-	/** 按玩家实体缓存上次同步值，重生或重登的新实体会自动收到完整快照。 */
 	private val syncedExperience = WeakHashMap<ServerPlayer, CombatExperiencePayload>()
 
 	fun register() {
-		// 生物死亡后再统计击杀，确保只有真正死亡的敌对生物才会增加战斗经验。
 		ServerLivingEntityEvents.AFTER_DEATH.register { entity, source ->
 			if (entity is ServerPlayer) {
 				val wasUltraHard = UltraHardDifficulties.isUltraHard(entity.level())
 				val experience = lifeCombatExperience(entity)
-				val correction = (1.0f - UltraHardEquipment.killDamageMultiplier(entity)) * 100.0f
-				resetCombatExperience(
+				val peakTier = CombatMath.momentumTier(currentMomentum(entity))
+				resetAll(
 					entity,
-					if (wasUltraHard) "本次生命结束：战斗经验 ${experience}，敌人伤害修正 -${formatPercent(correction)}%，已清零。" else null,
+					if (wasUltraHard && (experience > 0 || peakTier > 0)) {
+						Component.translatable("message.ultrahard.combat_life_summary", experience, peakTier)
+					} else null,
 				)
 				return@register
 			}
@@ -48,93 +64,190 @@ internal object UltraHardKillStreak {
 			if (!isHostile(entity)) return@register
 			val killer = resolvePlayerKiller(source) ?: return@register
 			if (killer.isCreative || killer.isSpectator) return@register
-			addCombatExperience(killer, entity)
+			onHostileKilled(killer, entity)
 		}
-
 	}
 
-	/** 经验变化后立即同步，避免 HUD 等到下次击杀或重新登录才刷新。 */
+	fun currentMomentum(player: ServerPlayer): Int = momentumStates[player.uuid]?.value ?: 0
+
+	fun currentTier(player: ServerPlayer): Int = CombatMath.momentumTier(currentMomentum(player))
+
+	/** 高档战意带来的常规敌对伤害减免倍率（1.0 ～ 0.85）。 */
+	fun incomingDamageMultiplier(player: ServerPlayer): Float =
+		CombatMath.momentumIncomingDamageMultiplier(currentMomentum(player))
+
+	/** 精准招架成功时立刻奖励战意，带来极强即时爽感。 */
+	fun onPerfectParry(player: ServerPlayer) {
+		if (!UltraHardDifficulties.isUltraHard(player.level()) || player.isCreative || player.isSpectator) return
+		addMomentum(player, UltraHardConfigs.values.momentumParryGain)
+	}
+
+	/** 受到有效伤害时小幅回落战意。 */
+	fun onPlayerHurt(player: ServerPlayer, damage: Float) {
+		if (damage < 1.0f || !UltraHardDifficulties.isUltraHard(player.level())) return
+		val state = momentumStates[player.uuid] ?: return
+		if (state.value <= 0) return
+		state.value = (state.value - UltraHardConfigs.values.momentumHurtLoss).coerceAtLeast(0)
+		state.lastCombatTick = player.level().gameTime
+		applyMomentumAttributes(player, state.value)
+		syncCombatExperience(player)
+	}
+
+	/** 每 tick 驱动脱战后的平滑衰减与属性同步。 */
+	fun tick(player: ServerPlayer, currentTick: Long) {
+		val state = momentumStates[player.uuid] ?: return
+		if (state.value <= 0) {
+			applyMomentumAttributes(player, 0)
+			return
+		}
+		val delay = UltraHardConfigs.values.momentumDecayDelayTicks.toLong()
+		if (currentTick - state.lastCombatTick >= delay && currentTick - state.lastDecayTick >= 20L) {
+			state.value = (state.value - 2).coerceAtLeast(0)
+			state.lastDecayTick = currentTick
+			applyMomentumAttributes(player, state.value)
+			syncCombatExperience(player)
+		}
+	}
+
 	fun syncCombatExperience(player: ServerPlayer) {
-		if (ServerPlayNetworking.canSend(player, CombatExperiencePayload.TYPE)) {
-			val config = UltraHardConfigs.values
-			val experience = (player as UltraHardPlayerState).ultrahardGetLifeCombatExperience()
-			val active = UltraHardDifficulties.isUltraHard(player.level()) && !player.isCreative && !player.isSpectator && player.isAlive
-			val payload = CombatExperiencePayload(experience, config.killDamageExperienceCap, active)
-			if (syncedExperience[player] == payload) return
-			ServerPlayNetworking.send(player, payload)
-			syncedExperience[player] = payload
+		if (!ServerPlayNetworking.canSend(player, CombatExperiencePayload.TYPE)) return
+		val config = UltraHardConfigs.values
+		val experience = lifeCombatExperience(player)
+		val momentum = currentMomentum(player)
+		val tier = CombatMath.momentumTier(momentum)
+		val active = UltraHardDifficulties.isUltraHard(player.level()) && !player.isCreative && !player.isSpectator && player.isAlive
+		val payload = CombatExperiencePayload(momentum, tier, experience, config.killDamageExperienceCap, active)
+		if (syncedExperience[player] == payload) return
+		ServerPlayNetworking.send(player, payload)
+		syncedExperience[player] = payload
+	}
+
+	private fun onHostileKilled(player: ServerPlayer, entity: Entity) {
+		val config = UltraHardConfigs.values
+		val isEliteKill = entity is net.minecraft.world.entity.Mob && EliteMob.isElite(entity)
+		val momentumGain = when {
+			isBoss(entity) -> CombatMath.MAX_MOMENTUM
+			isEliteKill -> config.momentumEliteKillGain
+			else -> config.momentumKillGain
+		}
+		addMomentum(player, momentumGain)
+		addLifeExperience(player, entity)
+	}
+
+	private fun addMomentum(player: ServerPlayer, delta: Int) {
+		if (delta <= 0) return
+		val state = momentumStates.getOrPut(player.uuid) { MomentumState() }
+		val oldTier = CombatMath.momentumTier(state.value)
+		state.value = (state.value + delta).coerceIn(0, CombatMath.MAX_MOMENTUM)
+		state.lastCombatTick = player.level().gameTime
+		val newTier = CombatMath.momentumTier(state.value)
+		applyMomentumAttributes(player, state.value)
+		syncCombatExperience(player)
+		if (newTier > oldTier) {
+			player.level().sendParticles(
+				ParticleTypes.ENCHANTED_HIT,
+				player.x,
+				player.y + player.bbHeight * 0.6,
+				player.z,
+				8 + newTier * 2,
+				0.35,
+				0.4,
+				0.35,
+				0.05,
+			)
+			player.sendOverlayMessage(
+				Component.translatable("message.ultrahard.momentum_tier_up", newTier, state.value),
+			)
 		}
 	}
 
-	/** 返回玩家当前生命累计的战斗经验。 */
-	private fun lifeCombatExperience(player: ServerPlayer): Int =
-		(player as UltraHardPlayerState).ultrahardGetLifeCombatExperience()
-
-	/** 按被击杀怪物的最大生命值增加经验，并在达到经验节点时显示正反馈。 */
-	private fun addCombatExperience(player: ServerPlayer, entity: Entity) {
+	private fun addLifeExperience(player: ServerPlayer, entity: Entity) {
 		val state = player as UltraHardPlayerState
 		val oldExperience = state.ultrahardGetLifeCombatExperience()
 		val config = UltraHardConfigs.values
-		val gainedExperience = if (isBoss(entity)) 1_000 else ceil((entity as net.minecraft.world.entity.LivingEntity).maxHealth.toDouble()).toInt().coerceIn(0, 100) + EliteMob.bonusExperience(entity)
+		val baseXp = if (isBoss(entity)) 1_000 else ceil((entity as LivingEntity).maxHealth.toDouble()).toInt().coerceIn(0, 100)
+		val gainedExperience = baseXp + EliteMob.bonusExperience(entity)
 		val newExperience = (oldExperience + gainedExperience).coerceAtMost(config.killDamageExperienceCap)
 		state.ultrahardSetLifeCombatExperience(newExperience)
 		syncCombatExperience(player)
+
 		val interval = config.killDamageExperienceMilestone
-		if (newExperience / interval <= oldExperience / interval) return
-
-		val multiplier = UltraHardEquipment.killDamageMultiplier(player)
-		val correction = (1.0f - multiplier) * 100.0f
-		// 粒子和 Action Bar 都只在经验节点触发，不污染聊天框。
-		player.level().sendParticles(
-			ParticleTypes.HAPPY_VILLAGER,
-			player.x,
-			player.y + player.bbHeight * 0.5,
-			player.z,
-			12,
-			0.35,
-			0.5,
-			0.35,
-			0.05,
-		)
-		player.sendOverlayMessage(
-			Component.literal("战斗磨炼：${newExperience}/${config.killDamageExperienceCap}｜敌人伤害修正：-${formatPercent(correction)}%"),
-		)
+		if (newExperience / interval > oldExperience / interval) {
+			player.level().sendParticles(
+				ParticleTypes.SOUL_FIRE_FLAME,
+				player.x,
+				player.y + player.bbHeight * 0.5,
+				player.z,
+				10,
+				0.35,
+				0.5,
+				0.35,
+				0.04,
+			)
+			player.sendOverlayMessage(
+				Component.translatable("message.ultrahard.combat_milestone", newExperience, config.killDamageExperienceCap),
+			)
+		}
 	}
 
-	/** 清空当前生命战斗经验，并在死亡时保留一条总结提示。 */
-	private fun resetCombatExperience(player: ServerPlayer, message: String? = null) {
-		val state = player as UltraHardPlayerState
-		state.ultrahardSetLifeCombatExperience(0)
+	private fun applyMomentumAttributes(player: ServerPlayer, momentum: Int) {
+		val bonus = CombatMath.momentumSpeedBonus(momentum)
+		val speedAttr = player.getAttribute(Attributes.MOVEMENT_SPEED)
+		val attackSpeedAttr = player.getAttribute(Attributes.ATTACK_SPEED)
+		if (bonus <= 0.0) {
+			speedAttr?.removeModifier(MOMENTUM_SPEED_ID)
+			attackSpeedAttr?.removeModifier(MOMENTUM_ATTACK_SPEED_ID)
+		} else {
+			speedAttr?.addOrUpdateTransientModifier(
+				AttributeModifier(MOMENTUM_SPEED_ID, bonus, AttributeModifier.Operation.ADD_MULTIPLIED_BASE),
+			)
+			attackSpeedAttr?.addOrUpdateTransientModifier(
+				AttributeModifier(MOMENTUM_ATTACK_SPEED_ID, bonus, AttributeModifier.Operation.ADD_MULTIPLIED_BASE),
+			)
+		}
+	}
+
+	private fun lifeCombatExperience(player: ServerPlayer): Int =
+		(player as UltraHardPlayerState).ultrahardGetLifeCombatExperience()
+
+	private fun resetAll(player: ServerPlayer, message: Component? = null) {
+		(player as UltraHardPlayerState).ultrahardSetLifeCombatExperience(0)
+		momentumStates.remove(player.uuid)
+		applyMomentumAttributes(player, 0)
 		syncCombatExperience(player)
-		if (message != null) player.sendSystemMessage(Component.literal(message))
+		if (message != null) player.sendSystemMessage(message)
 	}
 
-	/** 只允许玩家本人或玩家发射的投射物获得战斗经验。 */
 	private fun resolvePlayerKiller(source: net.minecraft.world.damagesource.DamageSource): ServerPlayer? {
 		(source.entity as? ServerPlayer)?.let { return it }
 		val projectile = source.directEntity as? Projectile ?: return null
 		return projectile.owner as? ServerPlayer
 	}
 
-	/** 进入创造或旁观时立即清空战斗经验，避免通过指令保留战斗收益。 */
 	fun trackGameMode(player: ServerPlayer) {
 		val mode = player.gameMode()
 		val previous = previousGameModes.put(player.uuid, mode)
 		if (mode == GameType.CREATIVE || mode == GameType.SPECTATOR) {
-			if (previous != mode || lifeCombatExperience(player) > 0) resetCombatExperience(player)
+			if (previous != mode || lifeCombatExperience(player) > 0 || currentMomentum(player) > 0) {
+				resetAll(player)
+			}
 		}
 	}
 
-	private fun formatPercent(value: Float): String = "%.0f".format(value)
-
-	/** 离开超困难时清空战斗经验；不额外发送聊天消息。 */
 	fun clear(player: ServerPlayer) {
-		if (lifeCombatExperience(player) > 0) resetCombatExperience(player)
+		if (lifeCombatExperience(player) > 0 || currentMomentum(player) > 0) resetAll(player)
+		else applyMomentumAttributes(player, 0)
 	}
 
-	/** 离线玩家只清理模式快照，不清理存档中的战斗经验。 */
 	fun clearOffline(playerIds: Set<UUID>) {
 		previousGameModes.keys.removeIf { it !in playerIds }
+		momentumStates.keys.removeIf { it !in playerIds }
+	}
+
+	fun clearAll() {
+		previousGameModes.clear()
+		momentumStates.clear()
+		syncedExperience.clear()
 	}
 
 	private fun isHostile(entity: Entity?): Boolean = entity is Enemy || entity is Monster

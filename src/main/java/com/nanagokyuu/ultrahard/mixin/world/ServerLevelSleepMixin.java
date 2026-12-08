@@ -1,6 +1,7 @@
 package com.nanagokyuu.ultrahard.mixin.world;
 
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
+import com.nanagokyuu.ultrahard.bloodmoon.BloodMoon;
 import com.nanagokyuu.ultrahard.difficulty.UltraHardDifficulties;
 import com.nanagokyuu.ultrahard.events.UltraHardSleep;
 import net.minecraft.server.level.ServerLevel;
@@ -9,14 +10,12 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
 /**
- * 在原版深睡眠人数条件检查时结算超困难睡眠治疗；跳夜资格完全沿用原版。
+ * 在原版深睡眠人数条件检查时结算超困难睡眠治疗：
+ * - 普通夜晚：先结算治疗再沿用原版跳夜；
+ * - 血月之夜：结算睡眠治疗并轻柔唤醒玩家，但返回 false 阻止跳过血月夜。
  */
 @Mixin(ServerLevel.class)
 public abstract class ServerLevelSleepMixin {
-	/**
-	 * 保留原版人数和深睡眠条件，不再追加血量或世界级禁夜限制。
-	 * 治疗必须在原版推进时间之前结算，否则跳到下一天后会使用错误的日期。
-	 */
 	@ModifyExpressionValue(
 			method = "tick",
 			at = @At(
@@ -26,9 +25,15 @@ public abstract class ServerLevelSleepMixin {
 	)
 	private boolean ultrahard$checkRestBeforeSkippingNight(boolean original) {
 		ServerLevel level = (ServerLevel) (Object) this;
-		if (original && UltraHardDifficulties.isUltraHard(level)) {
-			level.players().stream().filter(ServerPlayer::isSleeping).forEach(UltraHardSleep::healSleepingPlayer);
+		if (!original || !UltraHardDifficulties.isUltraHard(level)) {
+			return original;
 		}
-		return original;
+		if (BloodMoon.isBloodMoon(level)) {
+			// 血月允许睡觉回血，但不跳过血月夜：结算治疗后唤醒所有入睡玩家。
+			level.players().stream().filter(ServerPlayer::isSleeping).forEach(UltraHardSleep::wakeWithoutSkippingBloodMoon);
+			return false;
+		}
+		level.players().stream().filter(ServerPlayer::isSleeping).forEach(UltraHardSleep::healSleepingPlayer);
+		return true;
 	}
 }

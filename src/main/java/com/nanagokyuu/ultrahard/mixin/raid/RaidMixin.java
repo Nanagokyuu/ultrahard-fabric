@@ -1,24 +1,24 @@
 package com.nanagokyuu.ultrahard.mixin.raid;
 
-import com.nanagokyuu.ultrahard.mixin.accessor.RaidRaiderTypeAccessor;
 import com.nanagokyuu.ultrahard.config.UltraHardConfigs;
 import com.nanagokyuu.ultrahard.difficulty.UltraHardDifficulties;
-import com.nanagokyuu.ultrahard.UltraHardMod;
+import com.nanagokyuu.ultrahard.mixin.accessor.RaidRaiderTypeAccessor;
+import com.nanagokyuu.ultrahard.raid.UltraHardRaidContribution;
 import com.nanagokyuu.ultrahard.raid.UltraHardRaidRewards;
-import net.minecraft.world.Difficulty;
-import net.minecraft.core.BlockPos;
-import net.minecraft.server.level.ServerLevel;
-import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.entity.EntitySpawnReason;
-import net.minecraft.world.entity.EntityTypes;
-import net.minecraft.world.entity.monster.Ravager;
-import net.minecraft.world.entity.raid.Raid;
-import net.minecraft.world.entity.raid.Raider;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.Difficulty;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.monster.Ravager;
+import net.minecraft.world.entity.raid.Raid;
+import net.minecraft.world.entity.raid.Raider;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -30,13 +30,17 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * 接管袭击总波次、最终波阵容、骑乘单位与胜利奖励；通过访问器读取原版私有的兵种和英雄信息。
+ * 接管超困难八波袭击的最终波阵容与奖励：
+ * - 修复旧版未校验总波次就把其他难度袭击的额外奖励波（isBonusWave）清零的越权缺陷；
+ * - 最终波发奖要求玩家不仅在场，还必须对最终波袭击者造成过真实伤害贡献，杜绝躲土盒子挂机 5 秒领奖。
  */
 @Mixin(Raid.class)
 public abstract class RaidMixin {
 	@Shadow
 	@Final
 	private int numGroups;
+	@Shadow
+	private int groupsSpawned;
 	@Unique
 	private boolean ultrahard$eighthWaveRewardsGranted;
 	@Unique
@@ -44,7 +48,6 @@ public abstract class RaidMixin {
 	@Unique
 	private final Set<UUID> ultrahard$finalWaveParticipants = new HashSet<>();
 
-	/** 超困难为 8 波；直接返回可以避免新增枚举值导致序号分支匹配失败。 */
 	@Inject(method = "getNumGroups", at = @At("HEAD"), cancellable = true)
 	private void ultrahard$hardGroups(Difficulty difficulty, CallbackInfoReturnable<Integer> cir) {
 		if (UltraHardDifficulties.isUltraHard(difficulty)) {
@@ -52,10 +55,6 @@ public abstract class RaidMixin {
 		}
 	}
 
-	/**
-	 * 在原版读取兵种波次表之前接管最终波数量，避免新增波次访问原版表的范围之外。
-	 * 当前分支先将额外奖励波数量置零，再按总波次及当前波次判断是否使用配置阵容。
-	 */
 	@Inject(method = "getDefaultNumSpawns", at = @At("HEAD"), cancellable = true)
 	private void ultrahard$customEighthWave(
 			@Coerce Object raiderType,
@@ -63,13 +62,16 @@ public abstract class RaidMixin {
 			boolean isBonusWave,
 			CallbackInfoReturnable<Integer> cir
 	) {
+		int targetGroups = UltraHardConfigs.getValues().getRaidGroups();
+		// 只接管超困难总波次（默认 8 波），不再误伤普通/困难难度的袭击奖励波！
+		if (this.numGroups < targetGroups) {
+			return;
+		}
 		if (isBonusWave) {
 			cir.setReturnValue(0);
 			return;
 		}
-		int finalWave = isBonusWave ? this.numGroups : wav;
-		if (this.numGroups < UltraHardConfigs.getValues().getRaidGroups()
-				|| finalWave != UltraHardConfigs.getValues().getRaidGroups()) {
+		if (wav != targetGroups) {
 			return;
 		}
 
@@ -92,17 +94,18 @@ public abstract class RaidMixin {
 			boolean isBonusWave,
 			CallbackInfoReturnable<Integer> cir
 	) {
-		if (this.numGroups >= UltraHardConfigs.getValues().getRaidGroups()
-				&& wav >= UltraHardConfigs.getValues().getRaidGroups()) {
+		int targetGroups = UltraHardConfigs.getValues().getRaidGroups();
+		if (this.numGroups >= targetGroups && wav >= targetGroups) {
 			cir.setReturnValue(0);
 		}
 	}
 
-	/** 在原版生成完成后寻找最终波已有的卫道士坐骑，替换其中一个乘客并将新骑手登记进袭击。 */
 	@Inject(method = "spawnGroup", at = @At("TAIL"))
 	private void ultrahard$addPillagerRider(ServerLevel level, BlockPos pos, CallbackInfo ci) {
+		int targetGroups = UltraHardConfigs.getValues().getRaidGroups();
 		if (!UltraHardDifficulties.isUltraHard(level)
-				|| this.numGroups != UltraHardConfigs.getValues().getRaidGroups()) {
+				|| this.numGroups != targetGroups
+				|| this.groupsSpawned != targetGroups) {
 			return;
 		}
 
@@ -128,31 +131,33 @@ public abstract class RaidMixin {
 		raid.updateBossbar();
 	}
 
-	/** 第八波期间追踪实际在场的玩家；持续参与五秒后获得奖励资格。 */
 	@Unique
 	private void ultrahard$trackFinalWaveParticipants(ServerLevel level, Raid raid) {
 		if (this.numGroups != UltraHardConfigs.getValues().getRaidGroups()) return;
-		boolean finalWaveActive = raid.getAllRaiders().stream()
-				.anyMatch(raider -> raider.isAlive() && raider.getWave() == this.numGroups);
-		if (!finalWaveActive) return;
 		var finalRaiders = raid.getAllRaiders().stream()
 				.filter(raider -> raider.isAlive() && raider.getWave() == this.numGroups)
 				.toList();
+		if (finalRaiders.isEmpty()) return;
 		for (ServerPlayer player : level.players()) {
 			if (player.isCreative() || player.isSpectator()) continue;
 			boolean nearby = finalRaiders.stream().anyMatch(raider -> raider.distanceToSqr(player) <= 64.0 * 64.0);
 			if (!nearby) continue;
 			int ticks = this.ultrahard$finalWavePresenceTicks.merge(player.getUUID(), 1, Integer::sum);
-			if (ticks >= 100) this.ultrahard$finalWaveParticipants.add(player.getUUID());
+			if (ticks >= 100 && UltraHardRaidContribution.hasContributed(raid, player.getUUID())) {
+				this.ultrahard$finalWaveParticipants.add(player.getUUID());
+			}
 		}
 	}
 
-	/** 胜利后向所有合格参与者发奖；离线玩家进入待领取队列。 */
 	@Inject(method = "tick", at = @At("TAIL"))
 	private void ultrahard$rewardEighthWaveVictory(ServerLevel level, CallbackInfo ci) {
 		Raid raid = (Raid) (Object) this;
 		if (!this.ultrahard$eighthWaveRewardsGranted) {
 			this.ultrahard$trackFinalWaveParticipants(level, raid);
+		}
+		if (raid.isOver() && !raid.isVictory()) {
+			UltraHardRaidContribution.clearRaid(raid);
+			return;
 		}
 		if (ultrahard$eighthWaveRewardsGranted
 				|| !UltraHardDifficulties.isUltraHard(level)
@@ -169,5 +174,6 @@ public abstract class RaidMixin {
 			ServerPlayer player = level.getServer().getPlayerList().getPlayer(uuid);
 			if (player != null) UltraHardRaidRewards.deliver(player);
 		}
+		UltraHardRaidContribution.clearRaid(raid);
 	}
 }

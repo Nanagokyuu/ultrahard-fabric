@@ -3,7 +3,7 @@
 	"id": "ultrahard",
 	"version": "${version}",
 	"name": "Ultra Hard",
-	"description": "Adds Ultra Hard difficulty based on Hard, with no natural regeneration, progression-scaled hostile damage, hostile-target soft damage caps, faster non-gold equipment durability loss, fixed 8-wave raids, and daily sleep healing.",
+	"description": "Adds Ultra Hard difficulty based on Hard: no natural regen, 1.5x non-gold wear, Sunder & Perfect Parry, Gold Armor purification, Battle Momentum, Mob Alliance Command AI with procedural skeletal animations, Campfire Respite, 6 counterable elites, Day 8+ Blood Moon, and 8-wave raids.",
 	"authors": [
 		"Nanagokyuu"
 	],
